@@ -1,0 +1,248 @@
+directories:
+  README.md: |
+    # Supabase “Open Demo” ↔ Secure RLS (notes)
+
+    A tiny repo to **experience the default open demo** and then **lock it down**.
+    One table, one script, two outcomes:
+    - When the table is **OPEN**, unauthenticated insert/select **succeeds**.
+    - When the table is **SECURE** (RLS + owner-only), the same calls **fail / return []**.
+
+    ## Quick start (2-3 mins)
+
+    1) Create a throwaway project in **Supabase Studio** → copy **Project URL** + **anon key** from **Settings → API**.
+    2) Create table `public.notes` in **Table editor**:
+       - Keep `id (int8)` and `created_at (timestamptz default now())`.
+       - Add `content (text)`.
+       - **Flip RLS to Disabled** for the demo baseline (OPEN).
+       - *(If you prefer SQL: run `sql/create_notes.sql` in Studio → SQL Editor.)*
+    3) Copy `.env.example` → `.env`, fill `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`.
+    4) Run the smoke test:
+       ```bash
+       bash scripts/curl_open_demo.sh
+       ```
+       You’ll see an unauthenticated **INSERT** and **SELECT** succeed.
+
+    ## Lock it down (owner-only)
+
+    Either do it in the **Studio GUI** (Add column `user_id uuid`, then three policies) or run:
+    ```sql
+    -- sql/enable_rls_owner_only.sql
+    alter table public.notes enable row level security;
+    alter table public.notes add column if not exists user_id uuid;
+
+    -- read own
+    create policy if not exists "read_own"
+    on public.notes for select using (user_id = auth.uid());
+
+    -- insert own
+    create policy if not exists "insert_own"
+    on public.notes for insert with check (user_id = auth.uid());
+
+    -- update own
+    create policy if not exists "update_own"
+    on public.notes for update using (user_id = auth.uid());
+    ```
+    Re-run the same smoke test. **INSERT** now returns a 401/403 error JSON; **SELECT** returns `[]`.
+    That’s RLS doing the work.
+
+    ### Optional: the “RLS-OPEN” trap
+    If you want to illustrate “RLS on, still open,” run:
+    ```
+    sql/optional/open_demo_rls_on_permissive.sql
+    ```
+    It enables RLS but adds `USING (true)`/`WITH CHECK (true)`, so unauthenticated requests still pass.
+
+    ### Undo / reset
+    - Back to **OPEN**: `sql/optional/disable_rls_open.sql`
+    - Clean slate: `sql/factory_reset.sql` then start again.
+
+    ---
+
+    ## VHS (optional, for the article)
+    Two tapes under `demo/` render clean, readable GIFs:
+    - `open-then-read.tape` insert + select when OPEN
+    - `secure-read.tape` select + insert after securing (shows `[]` and 401/403)
+
+    > Requires `vhs` and `jq`. These are **optional** for readers; they’re here so your article is reproducible.
+
+    ---
+
+    ## Edge Function (optional)
+    See `supabase/functions/complete/` for a minimal server-secret example (OpenAI). Pairing RLS + server secrets covers the two biggest holes: data exposure and key leakage.
+
+    ---
+
+    _Scaffolded with **Skeletor**. To apply this template to any repo:_
+    ```
+    skeletor apply -f .skeletorrc --overwrite
+    ```
+
+  .env.example: |
+    # Fill these from Supabase → Settings → API
+    SUPABASE_URL="https://YOUR-PROJECT-REF.supabase.co"
+    SUPABASE_PUBLISHABLE_KEY="YOUR-ANON-PUBLISHABLE-KEY"
+
+  .gitignore: |
+    .env
+    .DS_Store
+    node_modules
+    demo/*.gif
+
+  scripts:
+    curl_open_demo.sh: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      # Load .env if present (does nothing if missing)
+      if [ -f .env ]; then
+        set -a
+        source .env
+        set +a
+      fi
+
+      : "${SUPABASE_URL:?Set SUPABASE_URL in env}"
+      : "${SUPABASE_PUBLISHABLE_KEY:?Set SUPABASE_PUBLISHABLE_KEY in env}"
+
+      BASE="$SUPABASE_URL/rest/v1/notes"
+      if command -v jq >/dev/null 2>&1; then JQ="jq ."; else JQ="cat"; fi
+
+      echo ">>> Using base URL: $BASE"
+
+      echo
+      echo ">>> Insert (no auth, anon key) expect success when OPEN / failure when SECURE"
+      curl -sS "$BASE" \
+        -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+        -H "Authorization: Bearer $SUPABASE_PUBLISHABLE_KEY" \
+        -H "Content-Type: application/json" \
+        -H "Prefer: return=representation" \
+        -d '{"content":"hello from curl open demo"}' | $JQ
+
+      echo
+      echo ">>> Read (no auth, anon key) expect rows when OPEN / [] when SECURE"
+      curl -sS "$BASE?select=%2A" \
+        -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+        -H "Authorization: Bearer $SUPABASE_PUBLISHABLE_KEY" | $JQ
+
+  sql:
+    create_notes.sql: |
+      -- Create table for the demo. If you use the Table Editor, disable the RLS toggle.
+      create table if not exists public.notes (
+        id bigserial primary key,
+        content text not null,
+        created_at timestamptz default now()
+      );
+
+    enable_rls_owner_only.sql: |
+      alter table public.notes enable row level security;
+      alter table public.notes add column if not exists user_id uuid;
+
+      do $$
+      begin
+        if exists (select 1 from pg_policies where schemaname='public' and tablename='notes' and policyname='select_all')
+        then execute 'drop policy "select_all" on public.notes'; end if;
+        if exists (select 1 from pg_policies where schemaname='public' and tablename='notes' and policyname='insert_all')
+        then execute 'drop policy "insert_all" on public.notes'; end if;
+      end$$;
+
+      create policy if not exists "read_own"
+      on public.notes for select using (user_id = auth.uid());
+
+      create policy if not exists "insert_own"
+      on public.notes for insert with check (user_id = auth.uid());
+
+      create policy if not exists "update_own"
+      on public.notes for update using (user_id = auth.uid());
+
+    factory_reset.sql: |
+      -- Drop policies, disable RLS, and drop the table (idempotent).
+      do $$
+      begin
+        if exists (select 1 from information_schema.tables where table_schema='public' and table_name='notes') then
+          begin
+            if exists (select 1 from pg_policies where schemaname='public' and tablename='notes') then
+              execute 'drop policy if exists "select_all" on public.notes';
+              execute 'drop policy if exists "insert_all" on public.notes';
+              execute 'drop policy if exists "read_own" on public.notes';
+              execute 'drop policy if exists "insert_own" on public.notes';
+              execute 'drop policy if exists "update_own" on public.notes';
+            end if;
+            begin execute 'alter table public.notes disable row level security'; exception when others then null; end;
+            drop table if exists public.notes cascade;
+          end;
+        end if;
+      end$$;
+
+    optional/open_demo_rls_on_permissive.sql: |
+      -- Optional: enable RLS but keep it effectively open.
+      alter table public.notes enable row level security;
+      create policy if not exists "select_all" on public.notes for select using (true);
+      create policy if not exists "insert_all"  on public.notes for insert with check (true);
+
+    optional/disable_rls_open.sql: |
+      -- Optional: turn RLS off (OPEN again).
+      alter table if exists public.notes disable row level security;
+
+  demo:
+    secure-read.tape: |
+      Output demo/secure-read.gif
+
+      Set Shell "bash"
+      Set FontSize 18
+      Set Width 1000
+      Set Height 620
+      Set TypingSpeed 60 ms
+      Set CursorBlink false
+
+      # Prep (hidden): env + helper function
+      Hide
+      Type 'set -euo pipefail'
+      Enter
+      Type 'set -a; source .env; set +a'
+      Enter
+      Type 'BASE="$SUPABASE_URL/rest/v1/notes"'
+      Enter
+      Type 'JQ=${JQ:-jq}; command -v "$JQ" >/dev/null 2>&1 || JQ=cat'
+      Enter
+      Type 'req_json() {'
+      Enter
+      Type '  local url="$1"; shift'
+      Enter
+      Type '  local tmp="$(mktemp)"'
+      Enter
+      Type '  local code'
+      Enter
+      Type '  code=$(curl -sS "$url" "$@" -o "$tmp" -w "%{http_code}")'
+      Enter
+      Type '  printf "\033[90mHTTP %s\033[0m\n" "$code"'
+      Enter
+      Type '  "$JQ" < "$tmp" || cat "$tmp"'
+      Enter
+      Type '  rm -f "$tmp"'
+      Enter
+      Type '}'
+      Enter
+      Type 'clear'
+      Enter
+      Show
+      Sleep 350 ms
+
+      Type 'req_json "$BASE?select=*" \'
+      Enter
+      Type '  -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \' 
+      Enter
+      Type '  -H "Authorization: Bearer $SUPABASE_PUBLISHABLE_KEY"'
+      Enter
+      Sleep 2000 ms
+
+      Enter
+      Type 'req_json "$BASE" -X POST \'
+      Enter
+      Type '  -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \' 
+      Enter
+      Type '  -H "Authorization: Bearer $SUPABASE_PUBLISHABLE_KEY" \'
+      Enter
+      Type '  -H "Content-Type: application/json" \'
+      Enter
+      Type '  -d "{\"content\":\"should fail under RLS\"}"'
+      Enter
+      Sleep 4200 ms
